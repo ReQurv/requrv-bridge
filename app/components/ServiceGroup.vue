@@ -24,6 +24,12 @@ const rows = computed(() =>
 )
 const ready = computed(() => keySaved.value && !!selectedModel.value)
 const isWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)
+// A desktop surface may ship on Windows through a dedicated channel (e.g. the
+// Microsoft Store); fall back to the vendor download page.
+function downloadUrl(surface: ServiceSurface): string {
+  if (surface.kind !== 'desktop') return ''
+  return isWindows ? surface.windowsDownloadUrl ?? surface.downloadUrl : surface.downloadUrl
+}
 const installTarget = ref<Extract<ServiceSurface, { kind: 'cli' }> | null>(null)
 const installCommand = computed(() => {
   const target = installTarget.value
@@ -130,7 +136,7 @@ const restoreBody = computed(() => {
             color="neutral"
             variant="outline"
             :aria-label="`Scarica ${row.surface.name}`"
-            @click="hive.openExternal(row.surface.downloadUrl)"
+            @click="hive.openExternal(downloadUrl(row.surface))"
           />
           <UButton
             v-if="row.configured"

@@ -3166,6 +3166,11 @@ async fn launch_hermes_cli(
 // it is open, so a running instance needs a confirmed restart (like
 // ChatGPT.app). The CLI reads the default home config, while the desktop app
 // may read its active named profile config.
+// On Windows the current official distribution is the Microsoft Store
+// (NousResearchInc.HermesAgent MSIX bundle); elsewhere the vendor site.
+#[cfg(windows)]
+const HERMES_DOWNLOAD_URL: &str = "https://apps.microsoft.com/detail/9PMXK8CZC7KR";
+#[cfg(not(windows))]
 const HERMES_DOWNLOAD_URL: &str = "https://hermes-agent.nousresearch.com/";
 
 // The macOS bundle is named HERMES-IDE.app; match any *.app whose name
@@ -3264,13 +3269,29 @@ fn hermes_checkout_app_path_in(root: &Path) -> Option<PathBuf> {
   found.into_iter().next()
 }
 
-// Windows: the desktop app is the GUI build (Hermes.exe), a separate surface
-// from the CLI, which is launched through hermes_cli_path — so `hermes` on PATH
-// is deliberately not a candidate here. The NSIS installer lays the app out
-// under %LOCALAPPDATA%\Programs; the HERMES-IDE spellings cover the older name,
-// and the "git" installer builds the app in place under the checkout instead.
+// Windows Store (.appinstaller/MSIX) installation, resolved like Claude
+// Desktop and ChatGPT (see msix_app_exe). Verified on a real device: the app
+// is published as "NousResearchInc.HermesAgent", and its manifest lists the
+// GUI launcher first (app\Hermes Agent.exe) — the packaged CLI
+// (app\resources\agent-payload\bin\hermes.exe) is a separate executable and is
+// not a candidate here, as it is reached through the execution aliases or
+// hermes_cli_path.
+#[cfg(windows)]
+fn hermes_store_app_exe() -> Option<PathBuf> {
+  msix_app_exe(&["NousResearchInc.HermesAgent*"], &["hermes"])
+}
+
+// Windows: the desktop app is a separate surface from the CLI, which is
+// launched through hermes_cli_path — so `hermes` on PATH is deliberately not a
+// candidate here. The Store bundle is the current official distribution and is
+// checked first; the NSIS installer laid the GUI build (Hermes.exe) out under
+// %LOCALAPPDATA%\Programs (the HERMES-IDE spellings cover the older name), and
+// the "git" installer builds the app in place under the checkout instead.
 #[cfg(windows)]
 fn hermes_app_path() -> Option<PathBuf> {
+  if let Some(exe) = hermes_store_app_exe() {
+    return Some(exe);
+  }
   let Ok(local) = std::env::var("LOCALAPPDATA") else {
     return None;
   };
@@ -6206,6 +6227,20 @@ mod tests {
       .expect("ChatGPT app non trovata: il test va eseguito su un PC con l'app Store installata");
     assert!(exe.is_file());
     println!("chatgpt app exe: {}", exe.display());
+  }
+
+  // Detection dell'installazione Store (MSIX, pubblicato come
+  // NousResearchInc.HermesAgent) di Hermes contro la macchina reale:
+  //   cargo test hermes_msix_real_machine -- --ignored --nocapture
+  // Da eseguire solo su un Windows con l'app Hermes del Microsoft Store.
+  #[cfg(windows)]
+  #[test]
+  #[ignore]
+  fn hermes_msix_real_machine() {
+    let exe = hermes_store_app_exe()
+      .expect("Hermes non trovato: il test va eseguito su un PC con l'app Store installata");
+    assert!(exe.is_file());
+    println!("hermes app exe: {}", exe.display());
   }
 
   // MCP: write/strip a server into each native client config, preserving
