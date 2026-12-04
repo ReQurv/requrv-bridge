@@ -3166,6 +3166,11 @@ async fn launch_hermes_cli(
 // it is open, so a running instance needs a confirmed restart (like
 // ChatGPT.app). The CLI reads the default home config, while the desktop app
 // may read its active named profile config.
+// On Windows the current official distribution is the Microsoft Store
+// (NousResearchInc.HermesAgent MSIX bundle); elsewhere the vendor site.
+#[cfg(windows)]
+const HERMES_DOWNLOAD_URL: &str = "https://apps.microsoft.com/detail/9PMXK8CZC7KR";
+#[cfg(not(windows))]
 const HERMES_DOWNLOAD_URL: &str = "https://hermes-agent.nousresearch.com/";
 
 // The macOS bundle is named HERMES-IDE.app; match any *.app whose name
@@ -3264,13 +3269,29 @@ fn hermes_checkout_app_path_in(root: &Path) -> Option<PathBuf> {
   found.into_iter().next()
 }
 
-// Windows: the desktop app is the GUI build (Hermes.exe), a separate surface
-// from the CLI, which is launched through hermes_cli_path — so `hermes` on PATH
-// is deliberately not a candidate here. The NSIS installer lays the app out
-// under %LOCALAPPDATA%\Programs; the HERMES-IDE spellings cover the older name,
-// and the "git" installer builds the app in place under the checkout instead.
+// Windows Store (.appinstaller/MSIX) installation, resolved like Claude
+// Desktop and ChatGPT (see msix_app_exe). Verified on a real device: the app
+// is published as "NousResearchInc.HermesAgent", and its manifest lists the
+// GUI launcher first (app\Hermes Agent.exe) — the packaged CLI
+// (app\resources\agent-payload\bin\hermes.exe) is a separate executable and is
+// not a candidate here, as it is reached through the execution aliases or
+// hermes_cli_path.
+#[cfg(windows)]
+fn hermes_store_app_exe() -> Option<PathBuf> {
+  msix_app_exe(&["NousResearchInc.HermesAgent*"], &["hermes"])
+}
+
+// Windows: the desktop app is a separate surface from the CLI, which is
+// launched through hermes_cli_path — so `hermes` on PATH is deliberately not a
+// candidate here. The Store bundle is the current official distribution and is
+// checked first; the NSIS installer laid the GUI build (Hermes.exe) out under
+// %LOCALAPPDATA%\Programs (the HERMES-IDE spellings cover the older name), and
+// the "git" installer builds the app in place under the checkout instead.
 #[cfg(windows)]
 fn hermes_app_path() -> Option<PathBuf> {
+  if let Some(exe) = hermes_store_app_exe() {
+    return Some(exe);
+  }
   let Ok(local) = std::env::var("LOCALAPPDATA") else {
     return None;
   };
@@ -3476,8 +3497,14 @@ fn yaml_mapping_at<'a>(
 // Rewrite only the Hive-owned model fields and provider entry; other model
 // options, other providers and other root values survive the YAML round trip.
 fn merge_hermes_provider(raw: &str, model: &str, key: &str, path: &Path) -> Result<String, String> {
-  let mut root: serde_yaml::Value = serde_yaml::from_str(raw)
-    .map_err(|e| format!("{} non è YAML valido: {e}. Correggi il file e riprova.", path.display()))?;
+  // Un documento vuoto (file appena creato dal launcher) parte da una mappa vuota;
+  // uno YAML valido ma non una mappa resta un errore: appartiene all'utente.
+  let mut root: serde_yaml::Value = if raw.trim().is_empty() {
+    serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
+  } else {
+    serde_yaml::from_str(raw)
+      .map_err(|e| format!("{} non è YAML valido: {e}. Correggi il file e riprova.", path.display()))?
+  };
   let Some(root) = root.as_mapping_mut() else {
     return Err(format!("{} deve contenere una mappa YAML", path.display()));
   };
@@ -3616,19 +3643,33 @@ fn remove_hermes_effort_plugin(home: &Path) {
 }
 
 // Back up (once, only while a file is not already ours) and rewrite each config
-// with the Hive provider and the selected model.
+// with the Hive provider and the selected model. An installation that has never
+// run yet has no Hermes folder at all: the launcher creates it and starts from an
+// empty config instead of asking the user to launch Hermes first.
 fn write_hermes_config_at(root: &Path, model: &str, key: &str) -> Result<(), String> {
   let paths = hermes_config_paths_at(root);
   let mut updates = Vec::with_capacity(paths.len());
   for path in paths {
-    let raw = std::fs::read_to_string(&path).map_err(|_| {
-      format!("Configurazione di Hermes non trovata ({}). Avvia Hermes una volta e riprova.", path.display())
-    })?;
+    let raw = match std::fs::read_to_string(&path) {
+      Ok(raw) => raw,
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        let Some(parent) = path.parent() else {
+          return Err(format!("Configurazione di Hermes non trovata ({}).", path.display()));
+        };
+        std::fs::create_dir_all(parent).map_err(|e| {
+          format!("Impossibile creare la cartella di Hermes ({}): {e}", parent.display())
+        })?;
+        String::new()
+      }
+      Err(e) => return Err(format!("Impossibile leggere {}: {e}", path.display())),
+    };
     let updated = merge_hermes_provider(&raw, model, key, &path)?;
     updates.push((path, raw, updated));
   }
   for (path, raw, updated) in updates {
-    if !hermes_config_has_provider(&path) {
+    // Un file vuoto non ha nulla da conservare: nessun backup, il ripristino
+    // rimuoverà le chiavi Hive (o il file stesso se non c'è altro).
+    if !raw.trim().is_empty() && !hermes_config_has_provider(&path) {
       let backup = backup_path_for(&path);
       if !backup.exists() {
         std::fs::write(&backup, raw.as_str())
@@ -3662,6 +3703,50 @@ fn write_hermes_config_in(home: &Path, model: &str, key: &str) -> Result<(), Str
   write_hermes_config_at(&hermes_root_in(home), model, key)
 }
 
+// Without a backup the file is the one the launcher created on a clean install:
+// drop only the Hive keys and leave whatever the user added afterwards. `None`
+// means nothing was left but our keys, so the file itself goes away.
+fn strip_hermes_provider(raw: &str, path: &Path) -> Result<Option<String>, String> {
+  let mut root: serde_yaml::Value = serde_yaml::from_str(raw)
+    .map_err(|e| format!("{} non è YAML valido: {e}. Correggi il file e riprova.", path.display()))?;
+  let Some(map) = root.as_mapping_mut() else {
+    return Err(format!("{} deve contenere una mappa YAML", path.display()));
+  };
+  let ours = format!("custom:{HERMES_PROVIDER_KEY}");
+  if let Some(model) = map.get_mut("model").and_then(|m| m.as_mapping_mut()) {
+    if model.get(yaml_string("provider")).and_then(|v| v.as_str()) == Some(ours.as_str()) {
+      for key in ["default", "provider", "base_url"] {
+        model.remove(yaml_string(key));
+      }
+      if model.is_empty() {
+        map.remove(yaml_string("model"));
+      }
+    }
+  }
+  if let Some(agent) = map.get_mut("agent").and_then(|a| a.as_mapping_mut()) {
+    if agent.get(yaml_string("reasoning_effort")).and_then(|v| v.as_str())
+      == Some(HERMES_REASONING_EFFORT)
+    {
+      agent.remove(yaml_string("reasoning_effort"));
+      if agent.is_empty() {
+        map.remove(yaml_string("agent"));
+      }
+    }
+  }
+  if let Some(providers) = map.get_mut("providers").and_then(|p| p.as_mapping_mut()) {
+    providers.remove(yaml_string(HERMES_PROVIDER_KEY));
+    if providers.is_empty() {
+      map.remove(yaml_string("providers"));
+    }
+  }
+  if map.is_empty() {
+    return Ok(None);
+  }
+  let rendered =
+    serde_yaml::to_string(&root).map_err(|e| format!("{}: YAML non serializzabile: {e}", path.display()))?;
+  Ok(Some(rendered))
+}
+
 // Back to the pre-Hive config: the one-shot backups written before the first
 // rewrite, for the default home and every profile.
 fn restore_hermes_config_at(root: &Path) -> Result<(), String> {
@@ -3671,6 +3756,19 @@ fn restore_hermes_config_at(root: &Path) -> Result<(), String> {
     }
     let backup = backup_path_for(&path);
     if !backup.exists() {
+      if !hermes_config_has_provider(&path) {
+        continue;
+      }
+      let raw = std::fs::read_to_string(&path).map_err(|e| format!("Impossibile leggere {}: {e}", path.display()))?;
+      match strip_hermes_provider(&raw, &path)? {
+        Some(updated) => {
+          std::fs::write(&path, updated)
+            .map_err(|e| format!("Impossibile scrivere {}: {e}", path.display()))?;
+        }
+        None => {
+          std::fs::remove_file(&path).map_err(|e| format!("Impossibile rimuovere {}: {e}", path.display()))?;
+        }
+      }
       continue;
     }
     std::fs::copy(&backup, &path).map_err(|e| format!("Impossibile scrivere {}: {e}", path.display()))?;
@@ -4894,6 +4992,40 @@ mod tests {
     let _ = std::fs::remove_dir_all(&root);
   }
 
+  // Installazione pulita: la cartella di Hermes non esiste ancora. Il launcher
+  // la crea e scrive la propria configurazione; il ripristino la annulla.
+  #[test]
+  fn writes_hermes_config_when_no_hermes_folder_exists_yet() {
+    let root = std::env::temp_dir().join(format!("requrv-hermes-clean-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let path = hermes_config_path_at(&root);
+    assert!(!root.exists());
+
+    write_hermes_config_at(&root, "requrv-small-3.8", "requrv_sk_test").unwrap();
+    let written: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(written["model"]["provider"], "custom:requrv");
+    assert_eq!(written["providers"]["requrv"]["api_key"], "requrv_sk_test");
+    assert!(hermes_configured_at(&root));
+    // Nessun backup: non c'era nulla da conservare.
+    assert!(!backup_path_for(&path).exists());
+    assert!(hermes_effort_plugin_dir(&root).join("__init__.py").is_file());
+
+    // Nessun backup e solo chiavi Hive: il file creato dal launcher viene rimosso.
+    restore_hermes_config_at(&root).unwrap();
+    assert!(!path.exists());
+    assert!(!hermes_effort_plugin_dir(&root).exists());
+    assert!(!hermes_configured_at(&root));
+
+    // Se l'utente ha aggiunto altro, il file resta e perde solo le chiavi Hive.
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(&path, "database:\n  journal_mode: wal\n").unwrap();
+    write_hermes_config_at(&root, "requrv-small-3.8", "requrv_sk_test").unwrap();
+    std::fs::remove_file(backup_path_for(&path)).unwrap();
+    restore_hermes_config_at(&root).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "database:\n  journal_mode: wal\n");
+    let _ = std::fs::remove_dir_all(&root);
+  }
+
   #[test]
   fn hermes_merge_preserves_model_options_and_other_providers_and_adds_missing_model() {
     let root = std::env::temp_dir().join(format!("requrv-hermes-merge-{}", std::process::id()));
@@ -6095,6 +6227,20 @@ mod tests {
       .expect("ChatGPT app non trovata: il test va eseguito su un PC con l'app Store installata");
     assert!(exe.is_file());
     println!("chatgpt app exe: {}", exe.display());
+  }
+
+  // Detection dell'installazione Store (MSIX, pubblicato come
+  // NousResearchInc.HermesAgent) di Hermes contro la macchina reale:
+  //   cargo test hermes_msix_real_machine -- --ignored --nocapture
+  // Da eseguire solo su un Windows con l'app Hermes del Microsoft Store.
+  #[cfg(windows)]
+  #[test]
+  #[ignore]
+  fn hermes_msix_real_machine() {
+    let exe = hermes_store_app_exe()
+      .expect("Hermes non trovato: il test va eseguito su un PC con l'app Store installata");
+    assert!(exe.is_file());
+    println!("hermes app exe: {}", exe.display());
   }
 
   // MCP: write/strip a server into each native client config, preserving
