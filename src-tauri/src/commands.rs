@@ -203,7 +203,7 @@ fn reapply_persisted_configs_at(
   }
   for path in hermes_config_paths_at(hermes_root) {
     if hermes_config_has_provider(&path) {
-      if let Err(e) = write_hermes_config_path(&path, model, key) {
+      if let Err(e) = write_hermes_config_path(&path, model, key, models) {
         failures.push(format!("Hermes ({}): {e}", path.display()));
       }
     }
@@ -215,6 +215,12 @@ fn reapply_persisted_configs_at(
 pub struct HiveModel {
   pub id: String,
   pub model_type: String,
+  /// Livelli di effort che il gateway pubblica per questo modello
+  /// (`reasoning_efforts` in GET /models). I client che sanno esprimerli — la
+  /// config di Hermes e il catalogo di Codex — ricevono esattamente questi, così
+  /// nessun selettore offre un livello a cui il gateway risponde 502.
+  #[serde(default)]
+  pub reasoning_efforts: Vec<String>,
 }
 
 fn verified_hive_model(requested: &str, models: &[HiveModel]) -> Option<String> {
@@ -272,7 +278,22 @@ pub async fn list_hive_models(key: String) -> Result<Vec<HiveModel>, String> {
             .and_then(|t| t.as_str())
             .unwrap_or_default()
             .to_string();
-          Some(HiveModel { id, model_type })
+          // Il gateway pubblica per ogni modello i livelli che accetta davvero
+          // (`reasoning_efforts`: giano low/high/xhigh, small-3.8 low/medium/xhigh).
+          // Un modello che non li dichiara resta senza: i client tengono il default.
+          let reasoning_efforts = m
+            .get("reasoning_efforts")
+            .and_then(|levels| levels.as_array())
+            .map(|levels| {
+              levels
+                .iter()
+                .filter_map(|level| level.as_str())
+                .map(|level| level.trim().to_lowercase())
+                .filter(|level| !level.is_empty())
+                .collect()
+            })
+            .unwrap_or_default();
+          Some(HiveModel { id, model_type, reasoning_efforts })
         })
         .collect()
     })
@@ -1247,7 +1268,7 @@ pub async fn launch_service(
     }
     ("hermes", "terminal") => {
       let directory = require_project_directory(project_directory.as_deref())?;
-      launch_hermes_cli(&app, model, key, &directory).await
+      launch_hermes_cli(&app, model, key, &models, &directory).await
     }
     _ => Err(format!("Avvio non valido: {service} in modalità {mode}")),
   }
@@ -1914,24 +1935,45 @@ fn reasoning_preset(level: &str) -> serde_json::Value {
 // Catalog entry for the app model picker. The Codex desktop engine's schema
 // is strict, so mirror the full field set ollama ships to ChatGPT (models
 // without thinking metadata get null/empty reasoning fields).
-fn hive_catalog_entry(model: &str, priority: i64) -> serde_json::Value {
+fn hive_catalog_entry(hive: &HiveModel, priority: i64) -> serde_json::Value {
+  let model = hive.id.as_str();
   let known = model == KNOWN_HIVE_MODEL;
   let context = hive_model_context(model);
   let inputs: &[&str] = if known { &KNOWN_HIVE_MODEL_CATALOG_INPUTS } else { &DEFAULT_HIVE_INPUTS };
-  let levels: Vec<serde_json::Value> = if known {
+  // I livelli vengono dal catalogo del gateway, quindi valgono per ogni modello
+  // e non solo per quello noto. "none" non è un livello del selettore Codex:
+  // lì è il toggle "thinking off" di Hive, che il picker non sa esprimere.
+  let levels: Vec<String> = if !hive.reasoning_efforts.is_empty() {
+    hive
+      .reasoning_efforts
+      .iter()
+      .filter(|level| level.as_str() != "none")
+      .cloned()
+      .collect()
+  } else if known {
     KNOWN_HIVE_MODEL_REASONING_LEVELS
       .iter()
-      .map(|level| reasoning_preset(level))
+      .map(|level| level.to_string())
       .collect()
   } else {
     Vec::new()
   };
+  // Default: "xhigh" quando c'è, altrimenti il livello più alto elencato.
+  let default_level: Option<&str> = if levels.iter().any(|l| l == KNOWN_HIVE_MODEL_DEFAULT_REASONING) {
+    Some(KNOWN_HIVE_MODEL_DEFAULT_REASONING)
+  } else {
+    levels.last().map(|l| l.as_str())
+  };
+  let presets: Vec<serde_json::Value> = levels
+    .iter()
+    .map(|level| reasoning_preset(level))
+    .collect();
   serde_json::json!({
     "slug": model,
     "display_name": model,
     "description": "Modello ReQurv AI Hive",
-    "default_reasoning_level": known.then_some(KNOWN_HIVE_MODEL_DEFAULT_REASONING),
-    "supported_reasoning_levels": levels,
+    "default_reasoning_level": default_level,
+    "supported_reasoning_levels": presets,
     "shell_type": "unified_exec",
     "visibility": "list",
     "supported_in_api": true,
@@ -1978,7 +2020,7 @@ fn build_hive_catalog(models: &[HiveModel]) -> serde_json::Value {
   let entries = picked
     .iter()
     .enumerate()
-    .map(|(i, m)| hive_catalog_entry(&m.id, i as i64))
+    .map(|(i, m)| hive_catalog_entry(m, i as i64))
     .collect::<Vec<_>>();
   serde_json::json!({ "models": entries })
 }
@@ -3143,6 +3185,7 @@ async fn launch_hermes_cli(
   app: &tauri::AppHandle,
   model: &str,
   key: &str,
+  models: &[HiveModel],
   working_directory: &Path,
 ) -> Result<(), String> {
   let bin = hermes_cli_path()
@@ -3151,7 +3194,7 @@ async fn launch_hermes_cli(
   assert_endpoint_available(&hive_openai_base_url(), key, "/chat/completions", "Hermes").await?;
 
   let home = home_dir().ok_or_else(|| "Home directory non trovata".to_string())?;
-  write_hermes_config_in(&home, model, key)?;
+  write_hermes_config_in(&home, model, key, models)?;
   launch_cli(app, "hermes", &bin, &[], &[], working_directory)
 }
 
@@ -3494,9 +3537,55 @@ fn yaml_mapping_at<'a>(
     .ok_or_else(|| format!("{}: il campo {key} deve essere una mappa YAML", path.display()))
 }
 
+// I modelli che il picker di Hermes deve elencare per il provider ReQurv: i
+// modelli di testo del catalogo, o l'intero catalogo quando il gateway non
+// dichiara i tipi (stessa regola di verified_hive_model e della UI).
+fn hermes_catalog_models(models: &[HiveModel]) -> Vec<&HiveModel> {
+  let text: Vec<&HiveModel> = models
+    .iter()
+    .filter(|m| m.model_type == "TEXT_GENERATION")
+    .collect();
+  if text.is_empty() {
+    models.iter().collect()
+  } else {
+    text
+  }
+}
+
+// `providers.requrv.models.<model>` come mappa, creata se assente. Una voce di
+// altra forma appartiene all'utente e resta un errore: non la sovrascriviamo.
+fn yaml_model_entry<'a>(
+  models: &'a mut serde_yaml::Mapping,
+  model: &str,
+  path: &Path,
+) -> Result<&'a mut serde_yaml::Mapping, String> {
+  let key = yaml_string(model);
+  if !models.contains_key(&key) || models.get(&key) == Some(&serde_yaml::Value::Null) {
+    models.insert(
+      key.clone(),
+      serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
+    );
+  }
+  models
+    .get_mut(&key)
+    .and_then(serde_yaml::Value::as_mapping_mut)
+    .ok_or_else(|| {
+      format!(
+        "{}: providers.{HERMES_PROVIDER_KEY}.models.{model} deve essere una mappa YAML",
+        path.display()
+      )
+    })
+}
+
 // Rewrite only the Hive-owned model fields and provider entry; other model
 // options, other providers and other root values survive the YAML round trip.
-fn merge_hermes_provider(raw: &str, model: &str, key: &str, path: &Path) -> Result<String, String> {
+fn merge_hermes_provider(
+  raw: &str,
+  model: &str,
+  key: &str,
+  models: &[HiveModel],
+  path: &Path,
+) -> Result<String, String> {
   // Un documento vuoto (file appena creato dal launcher) parte da una mappa vuota;
   // uno YAML valido ma non una mappa resta un errore: appartiene all'utente.
   let mut root: serde_yaml::Value = if raw.trim().is_empty() {
@@ -3525,8 +3614,31 @@ fn merge_hermes_provider(raw: &str, model: &str, key: &str, path: &Path) -> Resu
   provider.insert(yaml_string("name"), yaml_string(HERMES_PROVIDER_NAME));
   provider.insert(yaml_string("api"), yaml_string(&base));
   provider.insert(yaml_string("api_key"), yaml_string(key));
-  let models = yaml_mapping_at(provider, "models", path)?;
-  models.insert(yaml_string(model), serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+  let provider_models = yaml_mapping_at(provider, "models", path)?;
+  // Il catalogo del gateway è la fonte dei livelli: ogni modello di testo porta
+  // in config i suoi `reasoning_efforts`, così il picker di Hermes offre
+  // esattamente quelli e il clamp mappa il resto (minimal→low, ultra→xhigh).
+  // Hermes legge `models.<id>.reasoning_efforts` sia per il menu sia per il
+  // livello spedito: senza questa dichiarazione mostra l'intera scala e i
+  // livelli non supportati finiscono al gateway (502).
+  for candidate in hermes_catalog_models(models) {
+    let entry = yaml_model_entry(provider_models, &candidate.id, path)?;
+    if !candidate.reasoning_efforts.is_empty() {
+      entry.insert(
+        yaml_string("reasoning_efforts"),
+        serde_yaml::Value::Sequence(
+          candidate
+            .reasoning_efforts
+            .iter()
+            .map(|level| yaml_string(level))
+            .collect(),
+        ),
+      );
+    }
+  }
+  // Senza catalogo (avvio con chiave già salvata e lista non disponibile) il
+  // modello scelto resta l'unica voce: deve comunque esistere.
+  let _ = yaml_model_entry(provider_models, model, path)?;
   let rendered = serde_yaml::to_string(&serde_yaml::Value::Mapping(root.clone()))
     .map_err(|e| format!("{}: YAML non serializzabile: {e}", path.display()))?;
   Ok(rendered)
@@ -3556,12 +3668,14 @@ fn hermes_configured_in(home: &Path) -> bool {
   hermes_configured_at(&hermes_root_in(home))
 }
 
-// Hermes' pickers list its whole effort ladder (minimal…ultra), but the Hive
-// gateway only accepts low/medium/xhigh and answers 502 for the rest. The
+// Hermes' pickers list its whole effort ladder (minimal…ultra) and the gateway
+// answers 502 for a level the model does not know — and the accepted levels
+// differ per model (small-3.8: low/medium/xhigh, giano: low/high/xhigh), so a
+// single static set is either too wide or clamps a level the model has. The
 // sanctioned extension point is a user plugin under $HERMES_HOME/plugins, which
-// overrides the bundled "custom" provider by name: declaring the narrow set
-// makes Hermes' own clamp map every pick onto the nearest supported level
-// (minimal→low, high→medium, max/ultra→xhigh) instead of forwarding it.
+// overrides the bundled "custom" provider by name: it reads the per-model
+// declaration ReQurv Bridge writes in config.yaml and lets Hermes' own clamp map
+// every other pick onto the nearest level the model accepts.
 const HERMES_EFFORT_PLUGIN_MANIFEST: &str = "\
 name: requrv-effort-map
 kind: model-provider
@@ -3570,13 +3684,15 @@ description: ReQurv Hive - mappa gli effort di Hermes sui livelli accettati dal 
 author: ReQurv
 ";
 
-const HERMES_EFFORT_PLUGIN: &str = r#""""ReQurv Hive: map the effort levels the gateway rejects onto the three it accepts.
+const HERMES_EFFORT_PLUGIN: &str = r#"""ReQurv Hive: map Hermes' effort picks onto the levels the model accepts.
 
-Hermes' pickers list the whole internal ladder (minimal, low, medium, high,
-xhigh, max, ultra), but the Hive gateway only supports low, medium and xhigh
-and answers 502 for anything else. This profile replaces the bundled ``custom``
-provider, so the shared clamp maps every pick onto the nearest supported level
-(minimal -> low, high -> medium, max/ultra -> xhigh) instead of forwarding it.
+Hermes offers its whole internal ladder (minimal, low, medium, high, xhigh, max,
+ultra) and the gateway answers 502 for a level the model does not know; the
+accepted levels are per model (requrv-small-3.8: low/medium/xhigh, requrv-giano:
+low/high/xhigh). ReQurv Bridge writes each model's levels in
+``providers.requrv.models.<id>.reasoning_efforts`` and this profile reads them,
+so the shared clamp maps every other pick onto the nearest accepted level
+(minimal -> low, max/ultra -> xhigh) instead of forwarding it.
 """
 
 from typing import Any
@@ -3585,15 +3701,28 @@ from agent.reasoning_effort import clamp_effort
 from providers import register_provider
 from providers.base import ProviderProfile
 
-# "none" keeps "Disable reasoning" working; the rest is what the gateway accepts.
+# Fallback for configs written before the per-model declaration existed: the set
+# the gateway accepted back then. "none" keeps "Disable reasoning" working.
 SUPPORTED_EFFORTS = ("none", "low", "medium", "xhigh")
 
 
+def declared_efforts(model: str | None) -> tuple[str, ...]:
+    """Levels declared for this model in config.yaml, else the historical set."""
+    try:
+        from agent.reasoning_effort import declared_reasoning_efforts
+
+        levels = declared_reasoning_efforts("custom", model)
+    except Exception:  # an unreadable config must never break a request
+        levels = ()
+    # `none` is the on/off toggle: keep it once, whatever the gateway declares.
+    return tuple(dict.fromkeys(("none", *levels))) if levels else SUPPORTED_EFFORTS
+
+
 class RequrvProfile(ProviderProfile):
-    """Custom-provider profile for AI Hive: narrow effort vocabulary, medium default."""
+    """Custom-provider profile for AI Hive: per-model effort vocabulary, medium default."""
 
     def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...]:
-        return SUPPORTED_EFFORTS
+        return declared_efforts(model)
 
     def default_reasoning_config(self, model: str | None = None) -> dict | None:
         return {"enabled": True, "effort": "medium"}
@@ -3607,7 +3736,11 @@ class RequrvProfile(ProviderProfile):
             if effort == "none" or reasoning_config.get("enabled", True) is False:
                 top_level["reasoning_effort"] = "none"
             elif effort:
-                top_level["reasoning_effort"] = clamp_effort(effort, SUPPORTED_EFFORTS)
+                # The model's own levels, not one global scale: a model that takes
+                # "high" gets it, one that does not drops to its nearest level.
+                top_level["reasoning_effort"] = clamp_effort(
+                    effort, self.supported_reasoning_efforts(ctx.get("model"))
+                )
         return {}, top_level
 
 
@@ -3617,6 +3750,9 @@ requrv = RequrvProfile(
     aliases=("ollama", "local", "vllm", "llamacpp", "llama.cpp", "llama-cpp"),
     env_vars=(),
     base_url="",
+    # Anche il passo effort di `hermes model` / `hermes setup` offre i livelli
+    # del modello, non l'intera scala.
+    setup_reasoning_efforts=declared_efforts,
 )
 
 register_provider(requrv)
@@ -3646,7 +3782,12 @@ fn remove_hermes_effort_plugin(home: &Path) {
 // with the Hive provider and the selected model. An installation that has never
 // run yet has no Hermes folder at all: the launcher creates it and starts from an
 // empty config instead of asking the user to launch Hermes first.
-fn write_hermes_config_at(root: &Path, model: &str, key: &str) -> Result<(), String> {
+fn write_hermes_config_at(
+  root: &Path,
+  model: &str,
+  key: &str,
+  models: &[HiveModel],
+) -> Result<(), String> {
   let paths = hermes_config_paths_at(root);
   let mut updates = Vec::with_capacity(paths.len());
   for path in paths {
@@ -3663,7 +3804,7 @@ fn write_hermes_config_at(root: &Path, model: &str, key: &str) -> Result<(), Str
       }
       Err(e) => return Err(format!("Impossibile leggere {}: {e}", path.display())),
     };
-    let updated = merge_hermes_provider(&raw, model, key, &path)?;
+    let updated = merge_hermes_provider(&raw, model, key, models, &path)?;
     updates.push((path, raw, updated));
   }
   for (path, raw, updated) in updates {
@@ -3688,10 +3829,15 @@ fn write_hermes_config_at(root: &Path, model: &str, key: &str) -> Result<(), Str
   Ok(())
 }
 
-fn write_hermes_config_path(path: &Path, model: &str, key: &str) -> Result<(), String> {
+fn write_hermes_config_path(
+  path: &Path,
+  model: &str,
+  key: &str,
+  models: &[HiveModel],
+) -> Result<(), String> {
   let raw = std::fs::read_to_string(path)
     .map_err(|e| format!("Impossibile leggere {}: {e}", path.display()))?;
-  let updated = merge_hermes_provider(&raw, model, key, path)?;
+  let updated = merge_hermes_provider(&raw, model, key, models, path)?;
   std::fs::write(path, updated).map_err(|e| format!("Impossibile scrivere {}: {e}", path.display()))?;
   if let Some(home) = path.parent() {
     install_hermes_effort_plugin(home)?;
@@ -3699,8 +3845,13 @@ fn write_hermes_config_path(path: &Path, model: &str, key: &str) -> Result<(), S
   Ok(())
 }
 
-fn write_hermes_config_in(home: &Path, model: &str, key: &str) -> Result<(), String> {
-  write_hermes_config_at(&hermes_root_in(home), model, key)
+fn write_hermes_config_in(
+  home: &Path,
+  model: &str,
+  key: &str,
+  models: &[HiveModel],
+) -> Result<(), String> {
+  write_hermes_config_at(&hermes_root_in(home), model, key, models)
 }
 
 // Without a backup the file is the one the launcher created on a clean install:
@@ -3878,7 +4029,11 @@ fn quit_hermes_app() -> Result<(), String> {
 // Configure Hermes persistently for AI Hive. If an instance is already running,
 // the frontend asks for a restart confirmation before invoking restart_hermes_app.
 #[tauri::command]
-pub async fn launch_hermes_app(model: String, key: String) -> Result<AppRestartResult, String> {
+pub async fn launch_hermes_app(
+  model: String,
+  key: String,
+  models: Vec<HiveModel>,
+) -> Result<AppRestartResult, String> {
   let model = model.trim();
   let key = key.trim();
   if model.is_empty() {
@@ -3892,7 +4047,7 @@ pub async fn launch_hermes_app(model: String, key: String) -> Result<AppRestartR
   }
   assert_endpoint_available(&hive_openai_base_url(), key, "/chat/completions", "Hermes").await?;
   let home = home_dir().ok_or_else(|| "Home directory non trovata".to_string())?;
-  write_hermes_config_in(&home, model, key)?;
+  write_hermes_config_in(&home, model, key, &models)?;
   if hermes_app_running() {
     return Ok(AppRestartResult { restart_required: true });
   }
@@ -4504,7 +4659,7 @@ mod tests {
     let dns = tmp.join("ai.opencode.desktop");
     std::fs::create_dir_all(&dns).unwrap();
     std::fs::write(dns.join("OpenCode.exe"), "stub").unwrap();
-    assert_eq!(opencode_app_path_in(&[tmp.clone()]), Some(dns.join("OpenCode.exe")));
+    assert_eq!(opencode_app_path_in(std::slice::from_ref(&tmp)), Some(dns.join("OpenCode.exe")));
     let _ = std::fs::remove_dir_all(&tmp);
   }
 
@@ -4607,9 +4762,9 @@ mod tests {
   #[test]
   fn verified_hive_model_preserves_valid_choice_or_chooses_text_fallback() {
     let models = vec![
-      HiveModel { id: "image-model".into(), model_type: "IMAGE_GENERATION".into() },
-      HiveModel { id: "text-one".into(), model_type: "TEXT_GENERATION".into() },
-      HiveModel { id: "text-two".into(), model_type: "TEXT_GENERATION".into() },
+      HiveModel { id: "image-model".into(), model_type: "IMAGE_GENERATION".into(), reasoning_efforts: Vec::new() },
+      HiveModel { id: "text-one".into(), model_type: "TEXT_GENERATION".into(), reasoning_efforts: Vec::new() },
+      HiveModel { id: "text-two".into(), model_type: "TEXT_GENERATION".into(), reasoning_efforts: Vec::new() },
     ];
     assert_eq!(verified_hive_model("text-two", &models).as_deref(), Some("text-two"));
     assert_eq!(verified_hive_model("removed-model", &models).as_deref(), Some("text-one"));
@@ -4618,7 +4773,7 @@ mod tests {
     assert_eq!(
       verified_hive_model(
         "",
-        &[HiveModel { id: "image-model".into(), model_type: "IMAGE_GENERATION".into() }]
+        &[HiveModel { id: "image-model".into(), model_type: "IMAGE_GENERATION".into(), reasoning_efforts: Vec::new() }]
       ),
       None
     );
@@ -4691,7 +4846,7 @@ mod tests {
     std::fs::create_dir_all(&hermes_root).unwrap();
     std::fs::write(&root_config, original).unwrap();
     std::fs::write(&untouched_profile, original).unwrap();
-    let managed = merge_hermes_provider(original, "model-old", "requrv_sk_old", &managed_profile).unwrap();
+    let managed = merge_hermes_provider(original, "model-old", "requrv_sk_old", &[], &managed_profile).unwrap();
     std::fs::write(&managed_profile, managed).unwrap();
     configure_claude_desktop_in(&home, "model-old", "requrv_sk_old").unwrap();
 
@@ -4956,7 +5111,25 @@ mod tests {
     std::fs::write(&profile_path, original).unwrap();
     assert_eq!(hermes_config_paths_at(&root).len(), 2);
 
-    write_hermes_config_at(&root, "requrv-small-3.8", "requrv_sk_test").unwrap();
+    // Catalogo come lo restituisce il gateway: i livelli di effort arrivano da lì.
+    let catalog = vec![
+      HiveModel {
+        id: "requrv-small-3.8".into(),
+        model_type: "TEXT_GENERATION".into(),
+        reasoning_efforts: vec!["low".into(), "medium".into(), "xhigh".into()],
+      },
+      HiveModel {
+        id: "requrv-giano".into(),
+        model_type: "TEXT_GENERATION".into(),
+        reasoning_efforts: vec!["none".into(), "low".into(), "high".into(), "xhigh".into()],
+      },
+      HiveModel {
+        id: "requrv-embed".into(),
+        model_type: "EMBEDDING".into(),
+        reasoning_efforts: Vec::new(),
+      },
+    ];
+    write_hermes_config_at(&root, "requrv-small-3.8", "requrv_sk_test", &catalog).unwrap();
     for path in [&root_path, &profile_path] {
       let written = std::fs::read_to_string(path).unwrap();
       let parsed: serde_yaml::Value = serde_yaml::from_str(&written).unwrap();
@@ -4966,6 +5139,18 @@ mod tests {
       assert_eq!(parsed["providers"]["requrv"]["name"], "ReQurv");
       assert_eq!(parsed["providers"]["requrv"]["api_key"], "requrv_sk_test");
       assert!(parsed["providers"]["requrv"]["models"].get("requrv-small-3.8").is_some());
+      // Hermes legge questi livelli per il menu e per il clamp del wire.
+      for (model, levels) in [
+        ("requrv-small-3.8", "[low, medium, xhigh]"),
+        ("requrv-giano", "[none, low, high, xhigh]"),
+      ] {
+        assert_eq!(
+          parsed["providers"]["requrv"]["models"][model]["reasoning_efforts"],
+          serde_yaml::from_str::<serde_yaml::Value>(levels).unwrap()
+        );
+      }
+      // I modelli non di testo non entrano nel picker di Hermes.
+      assert!(parsed["providers"]["requrv"]["models"].get("requrv-embed").is_none());
       // Il ragionamento è pinnato al livello minimo attivo: la CLI pensa meno.
       assert_eq!(parsed["agent"]["reasoning_effort"], "medium");
       assert_eq!(parsed["database"]["journal_mode"], "wal");
@@ -5001,7 +5186,7 @@ mod tests {
     let path = hermes_config_path_at(&root);
     assert!(!root.exists());
 
-    write_hermes_config_at(&root, "requrv-small-3.8", "requrv_sk_test").unwrap();
+    write_hermes_config_at(&root, "requrv-small-3.8", "requrv_sk_test", &[]).unwrap();
     let written: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(written["model"]["provider"], "custom:requrv");
     assert_eq!(written["providers"]["requrv"]["api_key"], "requrv_sk_test");
@@ -5019,7 +5204,7 @@ mod tests {
     // Se l'utente ha aggiunto altro, il file resta e perde solo le chiavi Hive.
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(&path, "database:\n  journal_mode: wal\n").unwrap();
-    write_hermes_config_at(&root, "requrv-small-3.8", "requrv_sk_test").unwrap();
+    write_hermes_config_at(&root, "requrv-small-3.8", "requrv_sk_test", &[]).unwrap();
     std::fs::remove_file(backup_path_for(&path)).unwrap();
     restore_hermes_config_at(&root).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "database:\n  journal_mode: wal\n");
@@ -5031,7 +5216,7 @@ mod tests {
     let root = std::env::temp_dir().join(format!("requrv-hermes-merge-{}", std::process::id()));
     let path = root.join("config.yaml");
     let raw = "database:\n  journal_mode: wal\nagent:\n  max_turns: 7\nproviders:\n  openai: {name: OpenAI}\nmodel:\n  temperature: 0.25\n  extra: keep\n";
-    let merged = merge_hermes_provider(raw, "model with spaces:latest", "key: with spaces", &path).unwrap();
+    let merged = merge_hermes_provider(raw, "model with spaces:latest", "key: with spaces", &[], &path).unwrap();
     let value: serde_yaml::Value = serde_yaml::from_str(&merged).unwrap();
     assert_eq!(value["model"]["temperature"], 0.25);
     assert_eq!(value["model"]["extra"], "keep");
@@ -5047,9 +5232,46 @@ mod tests {
   // il clamp di Hermes mappa lì tutti gli altri (max e ultra compresi).
   #[test]
   fn hermes_effort_plugin_declares_only_gateway_levels() {
+    // Set storico: vale solo per le config senza dichiarazione per modello.
     assert!(HERMES_EFFORT_PLUGIN.contains(r#"SUPPORTED_EFFORTS = ("none", "low", "medium", "xhigh")"#));
     assert!(HERMES_EFFORT_PLUGIN.contains("register_provider(requrv)"));
     assert!(HERMES_EFFORT_PLUGIN.contains(r#"name="custom""#));
+    // Con la dichiarazione in config il clamp usa i livelli di quel modello, non
+    // la scala unica: `high` resta `high` su giano e scende su small-3.8.
+    assert!(HERMES_EFFORT_PLUGIN.contains("declared_reasoning_efforts"));
+    assert!(HERMES_EFFORT_PLUGIN.contains(r#"self.supported_reasoning_efforts(ctx.get("model"))"#));
+  }
+
+  // Il catalogo del gateway è la fonte dei livelli: una voce già presente non
+  // perde le altre opzioni dell'utente, e senza catalogo il modello scelto resta
+  // l'unica voce del provider.
+  #[test]
+  fn hermes_merge_declares_levels_without_clobbering_model_options() {
+    let root = std::env::temp_dir().join(format!("requrv-hermes-levels-{}", std::process::id()));
+    let path = root.join("config.yaml");
+    let raw = "providers:\n  requrv:\n    models:\n      requrv-giano:\n        context_length: 1234\n";
+    let catalog = vec![HiveModel {
+      id: "requrv-giano".into(),
+      model_type: "TEXT_GENERATION".into(),
+      reasoning_efforts: vec!["low".into(), "high".into(), "xhigh".into()],
+    }];
+    let merged = merge_hermes_provider(raw, "requrv-giano", "requrv_sk_test", &catalog, &path).unwrap();
+    let value: serde_yaml::Value = serde_yaml::from_str(&merged).unwrap();
+    let entry = &value["providers"]["requrv"]["models"]["requrv-giano"];
+    assert_eq!(entry["context_length"], 1234);
+    assert_eq!(
+      entry["reasoning_efforts"],
+      serde_yaml::from_str::<serde_yaml::Value>("[low, high, xhigh]").unwrap()
+    );
+
+    // Chiave già salvata, catalogo non disponibile: la voce del modello scelto
+    // esiste lo stesso e non dichiara livelli (Hermes tiene il default).
+    let without_catalog =
+      merge_hermes_provider("", "requrv-transcription", "requrv_sk_test", &[], &path).unwrap();
+    let value: serde_yaml::Value = serde_yaml::from_str(&without_catalog).unwrap();
+    let entry = &value["providers"]["requrv"]["models"]["requrv-transcription"];
+    assert!(entry.is_mapping(), "la voce del modello scelto deve esistere: {entry:?}");
+    assert!(entry.get("reasoning_efforts").is_none());
   }
 
   #[test]
@@ -5060,7 +5282,7 @@ mod tests {
     let path = hermes_config_path_at(&root);
     let malformed = "model: [unfinished\n";
     std::fs::write(&path, malformed).unwrap();
-    let result = write_hermes_config_at(&root, "model-a", "requrv_sk_test");
+    let result = write_hermes_config_at(&root, "model-a", "requrv_sk_test", &[]);
     assert!(result.is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
     assert!(!backup_path_for(&path).exists());
@@ -5111,7 +5333,7 @@ mod tests {
     let bundle = tmp.join("HERMES-IDE.app");
     std::fs::create_dir_all(&bundle).expect("create fake bundle");
     std::fs::create_dir_all(tmp.join("ChatGPT.app")).expect("create other app");
-    assert_eq!(find_hermes_bundle_in(&[tmp.clone()]), Some(bundle));
+    assert_eq!(find_hermes_bundle_in(std::slice::from_ref(&tmp)), Some(bundle));
     let empty = tmp.join("vuoto");
     assert_eq!(find_hermes_bundle_in(&[empty]), None);
     let _ = std::fs::remove_dir_all(&tmp);
@@ -5575,9 +5797,9 @@ mod tests {
   #[test]
   fn builds_hive_model_catalog_with_text_models_only() {
     let models = vec![
-      HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into() },
-      HiveModel { id: "image-x".into(), model_type: "IMAGE_GENERATION".into() },
-      HiveModel { id: "model-b".into(), model_type: "TEXT_GENERATION".into() },
+      HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into(), reasoning_efforts: Vec::new() },
+      HiveModel { id: "image-x".into(), model_type: "IMAGE_GENERATION".into(), reasoning_efforts: Vec::new() },
+      HiveModel { id: "model-b".into(), model_type: "TEXT_GENERATION".into(), reasoning_efforts: Vec::new() },
     ];
     let catalog = build_hive_catalog(&models);
     let entries = catalog["models"].as_array().expect("models array");
@@ -5597,6 +5819,7 @@ mod tests {
     let models = vec![HiveModel {
       id: "requrv-small-3.8".into(),
       model_type: "TEXT_GENERATION".into(),
+      reasoning_efforts: Vec::new(),
     }];
     let catalog = build_hive_catalog(&models);
     let entry = &catalog["models"][0];
@@ -5616,13 +5839,35 @@ mod tests {
     );
   }
 
+  // I livelli pubblicati dal gateway valgono per ogni modello, non solo per
+  // quello noto: giano ha low/high/xhigh e il suo catalogo lo deve dire.
+  #[test]
+  fn hive_catalog_uses_published_levels_for_every_model() {
+    let models = vec![HiveModel {
+      id: "requrv-giano".into(),
+      model_type: "TEXT_GENERATION".into(),
+      reasoning_efforts: vec!["none".into(), "low".into(), "high".into(), "xhigh".into()],
+    }];
+    let catalog = build_hive_catalog(&models);
+    let entry = &catalog["models"][0];
+    let efforts: Vec<&str> = entry["supported_reasoning_levels"]
+      .as_array()
+      .expect("levels")
+      .iter()
+      .map(|level| level["effort"].as_str().expect("effort"))
+      .collect();
+    // "none" è il toggle thinking-off di Hive: il selettore Codex non lo esprime.
+    assert_eq!(efforts, vec!["low", "high", "xhigh"]);
+    assert_eq!(entry["default_reasoning_level"], "xhigh");
+  }
+
   // Una sola tabella provider serve entrambe le superfici: il bearer token
   // autentica sia l'app sia la CLI, senza env_key (codex rifiuta di partire
   // se la variabile dichiarata manca).
   #[test]
   fn codex_provider_carries_bearer_token_for_app_and_cli() {
     let tmp = std::env::temp_dir().join(format!("requrv-bridge-test-codex-key-{}", std::process::id()));
-    let models = vec![HiveModel { id: "requrv-small-3.8".into(), model_type: "TEXT_GENERATION".into() }];
+    let models = vec![HiveModel { id: "requrv-small-3.8".into(), model_type: "TEXT_GENERATION".into(), reasoning_efforts: Vec::new() }];
     configure_chatgpt_app_in(&tmp, "requrv-small-3.8", &models, "requrv_sk_test").unwrap();
     let table: toml::Table = std::fs::read_to_string(codex_config_path_in(&tmp))
       .unwrap()
@@ -5669,7 +5914,7 @@ mod tests {
 
   #[test]
   fn hive_catalog_falls_back_to_full_list_without_type() {
-    let models = vec![HiveModel { id: "model-x".into(), model_type: String::new() }];
+    let models = vec![HiveModel { id: "model-x".into(), model_type: String::new(), reasoning_efforts: Vec::new() }];
     let catalog = build_hive_catalog(&models);
     assert_eq!(catalog["models"].as_array().expect("models array").len(), 1);
   }
@@ -5687,7 +5932,7 @@ mod tests {
     std::fs::write(dir.join("config.toml"), original_config.as_str()).expect("write config");
     std::fs::write(dir.join("auth.json"), original_auth).expect("write auth");
 
-    let models = vec![HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into() }];
+    let models = vec![HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into(), reasoning_efforts: Vec::new() }];
     configure_chatgpt_app_in(&tmp, "model-a", &models, "requrv_sk_test").expect("configure");
 
     let rendered = std::fs::read_to_string(dir.join("config.toml")).expect("read config back");
@@ -5752,7 +5997,7 @@ mod tests {
     let original_catalog = r#"{"models":[{"slug":"user-model"}]}"#;
     std::fs::write(codex_auth_path_in(&home), original_auth).unwrap();
     std::fs::write(codex_catalog_path_in(&home), original_catalog).unwrap();
-    let models = vec![HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into() }];
+    let models = vec![HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into(), reasoning_efforts: Vec::new() }];
     configure_chatgpt_app_in(&home, "model-a", &models, "requrv_sk_test").unwrap();
     assert_eq!(std::fs::read_to_string(codex_catalog_backup_path_in(&home)).unwrap(), original_catalog);
     std::fs::remove_file(codex_auth_path_in(&home)).unwrap();
@@ -5772,7 +6017,7 @@ mod tests {
     std::fs::create_dir_all(&dir).unwrap();
     let original_auth = r#"{"auth_mode":"chatgpt"}"#;
     std::fs::write(codex_auth_path_in(&home), original_auth).unwrap();
-    let models = vec![HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into() }];
+    let models = vec![HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into(), reasoning_efforts: Vec::new() }];
     configure_chatgpt_app_in(&home, "model-a", &models, "requrv_sk_test").unwrap();
     let newer_login = r#"{"auth_mode":"chatgpt","tokens":{"access_token":"new"}}"#;
     std::fs::write(codex_auth_path_in(&home), newer_login).unwrap();
@@ -5790,7 +6035,7 @@ mod tests {
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(codex_auth_path_in(&home), r#"{"auth_mode":"chatgpt"}"#).unwrap();
-    let models = vec![HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into() }];
+    let models = vec![HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into(), reasoning_efforts: Vec::new() }];
     configure_chatgpt_app_in(&home, "model-a", &models, "requrv_sk_test").unwrap();
     let backup = std::fs::read_to_string(codex_auth_backup_path_in(&home)).unwrap();
     std::fs::write(codex_auth_path_in(&home), "not JSON").unwrap();
@@ -5810,7 +6055,7 @@ mod tests {
     let original_catalog = "user-owned catalog";
     std::fs::write(codex_config_path_in(&home), bad_config).unwrap();
     std::fs::write(codex_catalog_path_in(&home), original_catalog).unwrap();
-    let models = vec![HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into() }];
+    let models = vec![HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into(), reasoning_efforts: Vec::new() }];
 
     assert!(configure_chatgpt_app_in(&home, "model-a", &models, "requrv_sk_test").is_err());
     assert_eq!(std::fs::read_to_string(codex_config_path_in(&home)).unwrap(), bad_config);
@@ -5828,8 +6073,8 @@ mod tests {
     std::fs::write(dir.join("config.toml"), original).expect("write config");
 
     let models = vec![
-      HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into() },
-      HiveModel { id: "model-b".into(), model_type: "TEXT_GENERATION".into() },
+      HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into(), reasoning_efforts: Vec::new() },
+      HiveModel { id: "model-b".into(), model_type: "TEXT_GENERATION".into(), reasoning_efforts: Vec::new() },
     ];
     configure_chatgpt_app_in(&tmp, "model-a", &models, "requrv_sk_test").expect("first configure");
     configure_chatgpt_app_in(&tmp, "model-b", &models, "requrv_sk_other").expect("second configure");
@@ -5849,7 +6094,7 @@ mod tests {
       std::env::temp_dir().join(format!("requrv-bridge-test-chatgpt-scratch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let dir = tmp.join(".codex");
-    let models = vec![HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into() }];
+    let models = vec![HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into(), reasoning_efforts: Vec::new() }];
 
     configure_chatgpt_app_in(&tmp, "model-a", &models, "requrv_sk_test").expect("first configure");
     configure_chatgpt_app_in(&tmp, "model-a", &models, "requrv_sk_other").expect("second configure");
@@ -5878,8 +6123,8 @@ mod tests {
       std::env::temp_dir().join(format!("requrv-bridge-test-chatgpt-catalog-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let models = vec![
-      HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into() },
-      HiveModel { id: "model-b".into(), model_type: "TEXT_GENERATION".into() },
+      HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into(), reasoning_efforts: Vec::new() },
+      HiveModel { id: "model-b".into(), model_type: "TEXT_GENERATION".into(), reasoning_efforts: Vec::new() },
     ];
     configure_chatgpt_app_in(&tmp, "model-a", &models, "requrv_sk_test").expect("configure");
     let catalog = codex_catalog_path_in(&tmp);
@@ -5908,7 +6153,7 @@ mod tests {
     std::fs::write(dir.join("config.toml"), original_config).expect("write config");
     std::fs::write(dir.join("auth.json"), original_auth).expect("write auth");
 
-    let models = vec![HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into() }];
+    let models = vec![HiveModel { id: "model-a".into(), model_type: "TEXT_GENERATION".into(), reasoning_efforts: Vec::new() }];
     configure_chatgpt_app_in(&tmp, "model-a", &models, "requrv_sk_test").expect("configure");
     restore_chatgpt_app_in(&tmp, "requrv_sk_test").expect("restore");
 

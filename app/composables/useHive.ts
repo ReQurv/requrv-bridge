@@ -40,6 +40,10 @@ export interface UpdateInfo {
 export interface HiveModel {
   id: string
   model_type: string
+  // Livelli di effort che il gateway dichiara per questo modello
+  // (`reasoning_efforts` in GET /models): Hermes li riceve in config.yaml,
+  // il catalogo Codex li usa per `supported_reasoning_levels`.
+  reasoning_efforts?: string[]
 }
 
 export interface McpServer {
@@ -530,7 +534,8 @@ export function useHive() {
         // le modifiche al riavvio; la CLI parte come processo nuovo.
         const result = await invoke<AppRestartResult>('launch_hermes_app', {
           model: selectedModel.value,
-          key: key.value.trim()
+          key: key.value.trim(),
+          models: chatModels.value
         })
         if (result.restart_required) {
           restartTarget.value = 'hermes'
