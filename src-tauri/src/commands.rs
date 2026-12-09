@@ -3614,7 +3614,21 @@ fn merge_hermes_provider(
   provider.insert(yaml_string("name"), yaml_string(HERMES_PROVIDER_NAME));
   provider.insert(yaml_string("api"), yaml_string(&base));
   provider.insert(yaml_string("api_key"), yaml_string(key));
+  // Hermes reads a `models` mapping as per-model metadata and live-probes
+  // GET /models for the picker, which also returns the non-chat models
+  // (embedding, image, transcription). `discover_models: false` makes the
+  // declared text models the whole catalog for that provider.
+  provider.insert(yaml_string("discover_models"), serde_yaml::Value::Bool(false));
   let provider_models = yaml_mapping_at(provider, "models", path)?;
+  // Una discovery precedente può aver lasciato nell'elenco anche i modelli non
+  // chat: con `discover_models: false` resterebbero nel picker, quindi si tolgono
+  // (solo quelli che il gateway dichiara esplicitamente non-testo).
+  for model_entry in models {
+    let kind = model_entry.model_type.trim().to_uppercase();
+    if !kind.is_empty() && kind != "TEXT_GENERATION" {
+      provider_models.remove(yaml_string(&model_entry.id));
+    }
+  }
   // Il catalogo del gateway è la fonte dei livelli: ogni modello di testo porta
   // in config i suoi `reasoning_efforts`, così il picker di Hermes offre
   // esattamente quelli e il clamp mappa il resto (minimal→low, ultra→xhigh).
@@ -5137,6 +5151,9 @@ mod tests {
       assert_eq!(parsed["model"]["default"], "requrv-small-3.8");
       assert_eq!(parsed["model"]["base_url"], hive_openai_base_url());
       assert_eq!(parsed["providers"]["requrv"]["name"], "ReQurv");
+      // Senza questo Hermes ri-scopre il catalogo live e mostra anche i modelli
+      // non chat (embedding, image, transcription).
+      assert_eq!(parsed["providers"]["requrv"]["discover_models"], false);
       assert_eq!(parsed["providers"]["requrv"]["api_key"], "requrv_sk_test");
       assert!(parsed["providers"]["requrv"]["models"].get("requrv-small-3.8").is_some());
       // Hermes legge questi livelli per il menu e per il clamp del wire.
@@ -5249,12 +5266,19 @@ mod tests {
   fn hermes_merge_declares_levels_without_clobbering_model_options() {
     let root = std::env::temp_dir().join(format!("requrv-hermes-levels-{}", std::process::id()));
     let path = root.join("config.yaml");
-    let raw = "providers:\n  requrv:\n    models:\n      requrv-giano:\n        context_length: 1234\n";
-    let catalog = vec![HiveModel {
-      id: "requrv-giano".into(),
-      model_type: "TEXT_GENERATION".into(),
-      reasoning_efforts: vec!["low".into(), "high".into(), "xhigh".into()],
-    }];
+    let raw = "providers:\n  requrv:\n    models:\n      requrv-giano:\n        context_length: 1234\n      requrv-embed: {}\n";
+    let catalog = vec![
+      HiveModel {
+        id: "requrv-giano".into(),
+        model_type: "TEXT_GENERATION".into(),
+        reasoning_efforts: vec!["low".into(), "high".into(), "xhigh".into()],
+      },
+      HiveModel {
+        id: "requrv-embed".into(),
+        model_type: "EMBEDDING".into(),
+        reasoning_efforts: Vec::new(),
+      },
+    ];
     let merged = merge_hermes_provider(raw, "requrv-giano", "requrv_sk_test", &catalog, &path).unwrap();
     let value: serde_yaml::Value = serde_yaml::from_str(&merged).unwrap();
     let entry = &value["providers"]["requrv"]["models"]["requrv-giano"];
@@ -5262,6 +5286,12 @@ mod tests {
     assert_eq!(
       entry["reasoning_efforts"],
       serde_yaml::from_str::<serde_yaml::Value>("[low, high, xhigh]").unwrap()
+    );
+    // Con la discovery spenta un modello non chat rimasto in config resterebbe
+    // nel picker: il catalogo dice che è un embedding, quindi si toglie.
+    assert!(
+      value["providers"]["requrv"]["models"].get("requrv-embed").is_none(),
+      "requrv-embed non deve restare nell'elenco dei modelli chat"
     );
 
     // Chiave già salvata, catalogo non disponibile: la voce del modello scelto
