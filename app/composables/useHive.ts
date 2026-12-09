@@ -79,6 +79,7 @@ export type ServiceSurface
     kind: 'desktop'
     name: string
     downloadUrl: string
+    windowsDownloadUrl?: string
     platforms?: Platform[]
   }
   | {
@@ -183,6 +184,8 @@ export const SERVICE_GROUPS: ServiceGroup[] = [
         kind: 'desktop',
         name: 'Hermes Desktop',
         downloadUrl: 'https://hermes-agent.nousresearch.com/',
+        // On Windows the desktop app ships as a Microsoft Store (MSIX) bundle.
+        windowsDownloadUrl: 'https://apps.microsoft.com/detail/9PMXK8CZC7KR',
         // Hermes Desktop ships for macOS and Windows only; Linux is CLI-only.
         platforms: ['macos', 'windows']
       },
